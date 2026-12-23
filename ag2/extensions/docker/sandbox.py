@@ -130,6 +130,21 @@ class DockerSandbox(SandboxBase):
         except TimeoutError:
             await self._restart_container()
             return ExecResult(output=f"Execution timed out after {exec_timeout}s", exit_code=124)
+        except asyncio.CancelledError:
+            # Docker does not stop an exec when its client goes away, so a
+            # cancelled command would keep running in the cached container
+            # and could still write files the next command then sees.
+            # Restarting the container is the only way to stop it, matching
+            # the timeout path above. The restart is shielded, including
+            # against repeated cancellation, so it finishes before the
+            # cancellation reaches the caller.
+            restart = asyncio.ensure_future(self._restart_container())
+            while not restart.done():
+                try:
+                    await asyncio.shield(restart)
+                except asyncio.CancelledError:
+                    continue
+            raise
         except APIError as e:
             return ExecResult(output=f"Docker API error: {e}", exit_code=1)
 
