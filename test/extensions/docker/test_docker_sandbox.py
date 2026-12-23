@@ -2,8 +2,10 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import asyncio
 import io
 import tarfile
+import threading
 from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 from typing import Any
@@ -100,6 +102,38 @@ class TestExec:
             await sandbox.exec(["echo", "2"])
 
         assert client.containers.run.call_count == 1
+
+    async def test_cancelled_exec_restarts_container(self) -> None:
+        # Docker does not stop an exec when its client goes away, so
+        # cancelling exec() must restart the cached container (as the
+        # timeout path does) instead of leaving the command running.
+        started = threading.Event()
+        release = threading.Event()
+
+        def blocking_exec(*args: Any, **kwargs: Any) -> SimpleNamespace:
+            started.set()
+            release.wait(timeout=5)
+            return _exec_result()
+
+        container = _fake_container()
+        container.exec_run = MagicMock(side_effect=blocking_exec)
+        client = _fake_client(container)
+        with patch("ag2.extensions.docker.sandbox.docker.from_env", return_value=client):
+            sandbox = DockerSandbox()
+            task = asyncio.create_task(sandbox.exec(["sh", "-c", "sleep 5; echo written > /tmp/m"]))
+            assert await asyncio.to_thread(started.wait, 5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            release.set()
+
+            container.stop.assert_called_once()
+
+            # The next command runs in a fresh container, not the one the
+            # cancelled command was left running in.
+            result = await sandbox.exec(["echo", "ok"])
+            assert result.exit_code == 0
+            assert client.containers.run.call_count == 2
 
     async def test_host_path_is_bind_mounted(self, tmp_path: Path) -> None:
         container = _fake_container()
